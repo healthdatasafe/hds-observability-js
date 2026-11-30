@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+- Lint toolchain: eslint 10 and neostandard 0.14.1 (dev only, no code change).
+
 ## [0.2.2] — 2026-09-29
 
 ### Fixed — the emitted instrumentation scope version

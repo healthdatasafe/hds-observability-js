@@ -39,9 +39,9 @@
     "@types/mocha": "^10.0.10",
     "@types/node": "^22.5.5",
     "c8": "^9.1.0",
-    "eslint": "^9.0.0",
+    "eslint": "^10.16.0",
     "mocha": "^10.7.3",
-    "neostandard": "^0.12.0",
+    "neostandard": "^0.14.1",
     "source-licenser": "^2.0.6",
     "typescript": "^5.9.3"
   },
