@@ -12,6 +12,25 @@ import {
 export const MIN_WINDOW_MS = 60_000;
 export const DEFAULT_WINDOW_MS = 300_000;
 export const DEFAULT_MIN_CELL_COUNT = 5;
+/** Longest a {@link Observability.stop} waits for the last export before giving up on it. */
+export const DEFAULT_STOP_TIMEOUT_MS = 2_000;
+
+/**
+ * The part of `process` that {@link ObservabilityOptions.flushOnExit} uses.
+ * Injectable for tests; defaults to the real `process`.
+ */
+export interface ExitHookTarget {
+  readonly pid: number;
+  prependListener: (event: string, listener: () => void) => unknown;
+  removeListener: (event: string, listener: () => void) => unknown;
+  listenerCount: (event: string) => number;
+  kill: (pid: number, signal?: string) => unknown;
+}
+
+export interface StopOptions {
+  /** Overrides {@link ObservabilityOptions.stopTimeoutMs} for this call. Only the first call's value counts. */
+  timeoutMs?: number;
+}
 
 export interface ObservabilityOptions<M extends string, E extends string> {
   service: ServiceIdentity;
@@ -43,9 +62,32 @@ export interface ObservabilityOptions<M extends string, E extends string> {
    * emitter shared by construction — found by plan 88 workstream D.)
    */
   onRefused?: (reason: DropReason, value: string) => void;
+  /**
+   * Bound on the last export done by {@link Observability.stop}, in ms. Default
+   * {@link DEFAULT_STOP_TIMEOUT_MS}. Past it `stop()` resolves anyway and the
+   * window is lost, named locally through `onRefused('export_failed', …)`.
+   */
+  stopTimeoutMs?: number;
+  /**
+   * Opt-in, default `false`: run {@link Observability.stop} on SIGTERM, SIGINT
+   * and `beforeExit`, for a host that has no shutdown path of its own.
+   *
+   * It never changes how the process ends. If the host listens to the signal
+   * too, the host keeps the decision to exit (it should `await obs.stop()`
+   * itself, which returns the same promise). If nothing else listens, the
+   * signal is raised again once the window is out (or the bound has passed), so
+   * the process dies of it exactly as it would have without this library.
+   * `beforeExit` does not fire on `process.exit()` or on an uncaught signal.
+   *
+   * A host that already handles its signals should leave this off and call
+   * `stop()` from its handler.
+   */
+  flushOnExit?: boolean;
   /** Injectable clock/timer, for tests. */
   now?: () => number;
   setInterval?: typeof setInterval;
+  /** Injectable process, for tests of {@link flushOnExit}. */
+  process?: ExitHookTarget;
 }
 
 export interface Observability<M extends string, E extends string> {
@@ -53,7 +95,19 @@ export interface Observability<M extends string, E extends string> {
   recordError: (code: E) => void;
   /** Force a window close and export. Normally driven by the timer. */
   flush: () => Promise<void>;
-  stop: () => Promise<void>;
+  /**
+   * Stop the timer and export the open window, once. Call it from the host's
+   * shutdown path (SIGTERM / SIGINT handler).
+   *
+   * - **Idempotent:** every call returns the same promise; the window is
+   *   exported once.
+   * - **Bounded:** resolves within `timeoutMs` (default
+   *   {@link ObservabilityOptions.stopTimeoutMs}) even if the exporter hangs.
+   * - **Never rejects.**
+   * - **Small cells still wait:** a cell under `minCellCount` is not sent
+   *   early. It ends with the process, unsent (FENCES.md, fence 4).
+   */
+  stop: (options?: StopOptions) => Promise<void>;
 }
 
 /**
@@ -78,6 +132,8 @@ export function createObservability<M extends string, E extends string> (
     windowMs = DEFAULT_WINDOW_MS,
     minCellCount = DEFAULT_MIN_CELL_COUNT,
     onRefused,
+    stopTimeoutMs = DEFAULT_STOP_TIMEOUT_MS,
+    flushOnExit = false,
     now = Date.now,
     setInterval: setIntervalFn = setInterval
   } = options;
@@ -103,6 +159,9 @@ export function createObservability<M extends string, E extends string> (
   }
   if (minCellCount < 1) {
     throw new Error('hds-observability: minCellCount must be >= 1');
+  }
+  if (!Number.isFinite(stopTimeoutMs) || stopTimeoutMs < 0) {
+    throw new Error('hds-observability: stopTimeoutMs must be a finite number >= 0');
   }
 
   const knownMethods = new Set<string>(methods);
@@ -157,6 +216,61 @@ export function createObservability<M extends string, E extends string> (
   // Do not hold the process open for telemetry.
   (timer as { unref?: () => void }).unref?.();
 
+  let stopping: Promise<void> | null = null;
+
+  function stop (stopOptions: StopOptions = {}): Promise<void> {
+    if (stopping !== null) return stopping;
+    const timeoutMs = stopOptions.timeoutMs ?? stopTimeoutMs;
+    clearInterval(timer);
+    removeExitHooks();
+    // After any export already in flight, so the open window is the last one.
+    const last = exporting.then(flush, flush);
+    exporting = last;
+    let bound: ReturnType<typeof setTimeout> | undefined;
+    // Kept referenced on purpose: under a signal with no other listener, an
+    // exporter that hangs without holding the loop must still end in the
+    // re-raise below, not in a quiet exit with code 0.
+    const timedOut = new Promise<boolean>((resolve) => {
+      bound = setTimeout(() => resolve(true), timeoutMs);
+    });
+    stopping = Promise.race([last.then(() => false), timedOut]).then((late) => {
+      clearTimeout(bound);
+      if (late) refuse('export_failed', `hds-observability: the shutdown export did not finish within ${timeoutMs} ms; the open window is lost`);
+    });
+    return stopping;
+  }
+
+  const hookTarget = options.process ?? (process as unknown as ExitHookTarget);
+  let hooksInstalled = false;
+
+  function onSignal (signal: 'SIGTERM' | 'SIGINT'): void {
+    // Prepended, so this runs before any host listener, `once` ones included:
+    // the count is still exact here.
+    const hostHandles = hookTarget.listenerCount(signal) > 1;
+    stop().then(() => {
+      if (hostHandles) return; // the host decides how and when to exit
+      try { hookTarget.kill(hookTarget.pid, signal); } catch { /* nothing left to do */ }
+    });
+  }
+  const onSigterm = (): void => onSignal('SIGTERM');
+  const onSigint = (): void => onSignal('SIGINT');
+  const onBeforeExit = (): void => { stop(); };
+
+  function removeExitHooks (): void {
+    if (!hooksInstalled) return;
+    hooksInstalled = false;
+    hookTarget.removeListener('SIGTERM', onSigterm);
+    hookTarget.removeListener('SIGINT', onSigint);
+    hookTarget.removeListener('beforeExit', onBeforeExit);
+  }
+
+  if (flushOnExit) {
+    hookTarget.prependListener('SIGTERM', onSigterm);
+    hookTarget.prependListener('SIGINT', onSigint);
+    hookTarget.prependListener('beforeExit', onBeforeExit);
+    hooksInstalled = true;
+  }
+
   return {
     recordCall (method, statusClass, durationMs) {
       if (!knownMethods.has(method)) return refuse('unknown_method', method);
@@ -169,10 +283,6 @@ export function createObservability<M extends string, E extends string> (
       agg.recordError(code);
     },
     flush,
-    async stop () {
-      clearInterval(timer);
-      await exporting;
-      await flush();
-    }
+    stop
   };
 }
