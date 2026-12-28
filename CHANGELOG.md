@@ -1,6 +1,27 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.0] — 2026-12-28
+
+### Fixed — a restart or deploy could drop the open window (B-2026-12-24-12)
+
+Windows live in memory and export every `windowMs`, so a process stopped inside a
+window lost it: on 2026-12-24 a container restart 20 s after a burst of errors meant
+they never reached the backend. `stop()` already exported the open window, but it
+could be called twice (two exports), had no bound of its own, and nothing ran it
+unless the host did.
+
+- `stop()` is now **idempotent** (one shared promise, one export), **bounded**
+  (`stopTimeoutMs`, default 2 s, or `stop({ timeoutMs })`; past it the window is lost
+  and named locally through `onRefused('export_failed', …)`), and **never rejects**.
+- New opt-in **`flushOnExit`**: runs `stop()` on SIGTERM, SIGINT and `beforeExit`.
+  The hooks are prepended and never change how the process ends: with a host
+  listener on the signal the host keeps the exit; with none, the signal is raised
+  again after the export. Default off; services that handle their own signals call
+  `stop()` from their handler.
+- Cells under `minCellCount` are **not** sent at shutdown: they end with the process
+  (FENCES.md, new fence 14 and "Deliberate consequences").
+- New exports: `DEFAULT_STOP_TIMEOUT_MS`, `StopOptions`, `ExitHookTarget`.
+- Instrumentation scope version `0.3.0`.
 
 ### Changed
 - Security: lockfile updates for the dev tools' brace-expansion and js-yaml (fixes the open advisories; dev only, no

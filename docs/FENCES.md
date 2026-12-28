@@ -34,7 +34,7 @@ processors do to the payload.
 | 2 | An unregistered id is refused, counted, and never emitted. | `createObservability` set-membership checks, `recordDrop` | *drops an interpolated method id*; *drops an unregistered error code* |
 | 3 | No event-level record leaves. Only per-window totals are serialised. | `Aggregator` accumulates; `flush` emits cells | *defers rather than drops* |
 | 4 | No cell below `minCellCount` is ever emitted. | `Aggregator.flush` skips and retains sub-threshold cells | *withholds a sub-threshold cell*; *a single rare event is never emitted* |
-| 5 | Export is fixed-cadence, never flush-on-event. | interval timer in `createObservability`; no export path from `recordCall`/`recordError` | *(structural: no code path exists)* |
+| 5 | Export is fixed-cadence, never flush-on-event. The one extra export is the last window at shutdown (`stop()`), which a process stop triggers, never a recorded event. | interval timer in `createObservability`; no export path from `recordCall`/`recordError` | *(structural: no code path exists)* |
 | 6 | Windows cannot be shortened toward per-event reporting. | `MIN_WINDOW_MS` floor | *refuses a window shorter than the floor* |
 | 7 | The resource carries exactly three attributes and nothing is detected. | `otlp.ts` builds the resource from `ServiceIdentity` only | *emits exactly three resource attributes* |
 | 8 | Service identity cannot smuggle a runtime value. | `SERVICE_FIELD_RE` validation at construction | *refuses a service identity that could carry a runtime value* |
@@ -43,6 +43,7 @@ processors do to the payload.
 | 11 | Every refusal names its offending value somewhere an operator can reach — locally, never on the wire. | `onRefused(reason, value)`; omitting it warns once | *#2 a refusal names the offending value*; *#2b omitting the sink warns ONCE* |
 | 12 | Auth headers never appear in the payload body. | `otlpExporter` puts them in `fetch` headers only | *the auth header does not bleed into the body* |
 | 13 | The attribute inventory is exactly seven keys, enumerated rather than spot-checked. | `otlp.ts` `attrs()` call sites | *enumerates the attribute inventory* |
+| 14 | The shutdown export keeps fence 4, runs once, is bounded, and never changes how the process ends. | `stop()` (one shared promise, `stopTimeoutMs`); opt-in `flushOnExit` hooks, prepended, re-raising the signal only when no host listener exists | `tests/shutdown.test.ts`: *does not send a cell under the threshold early*; *is idempotent*; *is bounded*; *with a host listener … never re-raises*; *in a real child process* |
 
 ## Deliberate consequences
 
@@ -52,6 +53,20 @@ fires once and never again stays below the threshold forever. This is intended:
 rare events are diagnosed from local logs, which stay on our own infrastructure
 and carry the full context. Do not "fix" this by lowering `minCellCount` to 1 on
 a low-traffic service; that is precisely where a cell of 1 identifies someone.
+
+**At shutdown, cells under the threshold are lost, not sent early** (B-2026-12-24-12,
+0.3.0). `stop()` exports the open window so a restart or deploy no longer drops up to
+a whole window of calls and errors, but it closes that window like any other: a cell
+under `minCellCount` stays deferred, and the deferred cells end with the process.
+Sending them "because it is the last chance" would emit exactly the small cell fence 4
+refuses, at the moment a rare failure is most likely. Nothing counts them on the wire
+either: a count of withheld cells is the same signal in another form. Diagnose them
+from local logs. The last window is also shorter than `windowMs`; its end time tells
+when the process stopped, not when any event happened.
+
+**The shutdown export waits at most `stopTimeoutMs`** (default 2 s). Past it `stop()`
+resolves, the window is lost, and the loss is named locally through
+`onRefused('export_failed', …)`. A telemetry path must not hold up a deploy.
 
 **Alerting is on rates and shapes, not on individual errors.** Nothing here
 carries a stack trace, a message, or a timestamp finer than the window.

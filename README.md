@@ -76,6 +76,29 @@ and nothing is detected.
   is that a genuinely rare event never reaches the vendor; diagnose those from
   local logs.
 
+## Shutdown
+
+Windows live in memory, so a stop without an export drops the open window (up to
+`windowMs` of calls and errors). Call `stop()` from the service's own shutdown path:
+
+```ts
+process.once('SIGTERM', () => {
+  obs.stop().finally(() => process.exit(0));
+});
+```
+
+- `stop()` exports the open window **once** (every call returns the same promise),
+  **never rejects**, and resolves within `stopTimeoutMs` (default 2 s; per call:
+  `stop({ timeoutMs })`) even if the collector hangs.
+- Cells under `minCellCount` are **not** sent early: they end with the process,
+  unsent ([`docs/FENCES.md`](docs/FENCES.md), fence 14).
+- **`flushOnExit: true`** (opt-in) runs `stop()` on SIGTERM, SIGINT and `beforeExit`,
+  for a process with no shutdown path of its own. It never changes how the process
+  ends: if the host also listens to the signal, the host keeps the exit; if nothing
+  else does, the signal is raised again after the export, so the process dies of it
+  as it would have. A host that handles its signals should leave it off and call
+  `stop()` itself.
+
 ## Scope
 
 This library covers what *it* sends. It does not stop another dependency opening
